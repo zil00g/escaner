@@ -1,0 +1,943 @@
+#!/bin/bash
+# Analiza archivos con ClamAV (clamd + firmas extra) y YARA Forge, también
+# dentro de .zip y .tar, y si lo activas consulta el hash en VirusTotal y en
+# fuentes públicas de IOC (CIRCL hashlookup, AlienVault OTX, MalwareBazaar,
+# ThreatFox), la URL de descarga en URLhaus y los paquetes npm/PyPI/VSCode en
+# OpenSourceMalware.
+#   escanear [--online|--sin-vt|--offline] [--tsv] <archivo|carpeta>...   análisis manual (solo informa)
+#   escanear --osm <package|domain|url|ip|repository|container|wallet> <valor> [ecosistema] [versión]
+#   escanear --vigilar [carpeta]          vigila una carpeta; sin ella, las de vigilar= en
+#                                         los ajustes o, si no hay, la de descargas del sistema
+#   escanear --accion <cuarentena|papelera|ignorar|restaurar> <archivo>...
+# Nunca mueve ni borra nada por su cuenta: al vigilar, cada detección abre una
+# notificación con botones (Cuarentena / Papelera / Abrir carpeta / Ignorar).
+# "Ignorar" guarda el SHA-256 en ~/.config/escanear/ignorados y no vuelve a avisar.
+# Por defecto no sale nada del equipo: las consultas online se activan con
+# online=si en ~/.config/escanear/ajustes (ver más abajo). Solo se manda el
+# hash, nunca el archivo. Claves en ~/.config/escanear: vt-api-key,
+# abusech-api-key (MalwareBazaar, ThreatFox, URLhaus), otx-api-key (opcional)
+# y osm-api-key.
+
+VERSION=7.2
+[ "$1" = --version ] && { echo "$VERSION"; exit; }
+BASE=$(dirname "$(readlink -f "$0")")
+# shellcheck source=idioma.sh
+. "$BASE/idioma.sh"
+cargar_idioma "$BASE"
+DESCARGAS=$(xdg-user-dir DOWNLOAD 2>/dev/null)
+[ -d "$DESCARGAS" ] || DESCARGAS=$HOME/Downloads
+YARA_RULES=${ESCANEAR_YARA:-/var/lib/yara-forge/core.yarc}
+QUARANTINE="$HOME/Cuarentena"
+CONF="$HOME/.config/escanear"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/escanear"
+LOG="$STATE/escanear.log"
+IGNORED="$CONF/ignorados"
+VT_KEY_FILE="$CONF/vt-api-key"
+VT_MIN=3            # motores de VirusTotal que deben marcarlo para avisar
+VT_INTERVAL=16      # segundos entre consultas (API gratuita: 4/min)
+VT_DAILY_MAX=480    # API gratuita: 500/día
+ABUSECH_KEY_FILE="$CONF/abusech-api-key"
+OTX_KEY_FILE="$CONF/otx-api-key"
+OTX_MIN=2           # pulsos de OTX para considerarlo sospechoso (hay ruido)
+CIRCL_COMMON=5      # en tantos paquetes conocidos o más = archivo común (licencias, libs…)
+OSM_KEY_FILE="$CONF/osm-api-key"
+OSM_API=https://api.opensourcemalware.com/functions/v1
+OSM_MAX=150         # dependencias a revisar como mucho por archivo
+OSM_PARALLEL=4
+YARA_MAX=$((400 * 1024 * 1024))     # YARA: no analizar archivos más grandes
+YARA_TIMEOUT=120                    # segundos por archivo
+ARCHIVE_MAX=$((200 * 1024 * 1024))  # no descomprimir .tar.* más grandes para buscar manifiestos
+WATCH_PARALLEL=3                    # consultas online simultáneas al vigilar
+# Todo lo que guarda Escaner es solo tuyo: rutas, URLs, claves
+umask 077
+mkdir -p "$STATE" "$CONF"
+chmod -R go= "$STATE" "$CONF"
+touch "$IGNORED"
+# Antes estos ficheros iban sueltos en ~/.local/state; se pasan a su carpeta
+for viejo in "${STATE%/*}"/escanear.log "${STATE%/*}"/escanear.log.1 "${STATE%/*}"/vt-last "${STATE%/*}"/vt-count-* "${STATE%/*}"/vt.lock; do
+	[ -e "$viejo" ] && mv -n -- "$viejo" "$STATE/"
+done
+
+# Ajustes en ~/.config/escanear/ajustes, una línea clave=valor:
+#   online=si     consultar fuentes online (por defecto no: nada sale del equipo)
+#   anonimo=si    solo fuentes sin clave (CIRCL, OTX) y siempre por Tor;
+#                 VirusTotal, abuse.ch y OSM se saltan porque la clave identifica
+#   tor=host:puerto   proxy SOCKS de Tor (por defecto 127.0.0.1:9050)
+ajuste() { sed -n "s/^$1=//p" "$CONF/ajustes" 2>/dev/null | tail -1; }
+ONLINE=$(ajuste online); ONLINE=${ONLINE:-no}
+ANONIMO=$(ajuste anonimo); ANONIMO=${ANONIMO:-no}
+TOR_PROXY=$(ajuste tor); TOR_PROXY=${TOR_PROXY:-127.0.0.1:9050}
+RED=()
+[ "$ANONIMO" = si ] && RED=(--socks5-hostname "$TOR_PROXY")
+
+LOG_MAX=$((5 * 1024 * 1024))   # al pasar de 5 MB el registro pasa a escanear.log.1
+
+log() {
+	local msg="$*"
+	[ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt $LOG_MAX ] && mv -f "$LOG" "$LOG.1"
+	echo "$(date '+%F %T') ${msg//$'\n'/\\n}" >> "$LOG"
+}
+
+# Escapa texto para el cuerpo de las notificaciones (admiten marcado tipo HTML)
+markup_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# Límite de tamaño de clamd en bytes (MaxFileSize de clamd.conf)
+clamd_max_bytes() {
+	local v
+	v=$(awk '$1 == "MaxFileSize" {print $2}' /etc/clamav/clamd.conf 2>/dev/null)
+	v=${v:-25M}
+	case "$v" in
+		*[Kk]) echo $(( ${v%?} * 1024 )) ;;
+		*[Mm]) echo $(( ${v%?} * 1024 * 1024 )) ;;
+		*[Gg]) echo $(( ${v%?} * 1024 * 1024 * 1024 )) ;;
+		*) echo "$v" ;;
+	esac
+}
+
+# Mueve a ~/Cuarentena sin ningún permiso, para que no se abra ni con doble
+# clic, y deja al lado una ficha .info para poder devolverlo a su sitio.
+quarantine() {
+	local f=$1 motivo=$2 hash=$3 modo dest ruta
+	mkdir -p "$QUARANTINE"
+	chmod 700 "$QUARANTINE"
+	modo=$(stat -c %a -- "$f" 2>/dev/null) || return 1
+	ruta=$(realpath -m -- "$f")
+	[ -n "$hash" ] || hash=$(sha256sum < "$f" | cut -d' ' -f1)
+	dest="$QUARANTINE/$(date +%Y%m%d-%H%M%S)_$(basename "$f")"
+	[ -e "$dest" ] && dest="$dest.$RANDOM$RANDOM"
+	if ! mv -n -- "$f" "$dest" || [ -e "$f" ]; then
+		return 1
+	fi
+	chmod 000 -- "$dest"
+	{
+		printf 'origen=%s\n' "${ruta//$'\n'/ }"
+		printf 'origen64=%s\n' "$(printf '%s' "$ruta" | base64 -w0)"
+		printf 'hash=%s\nfecha=%s\nmodo=%s\n' "$hash" "$(date '+%F %T')" "$modo"
+		printf 'motivo=%s\n' "${motivo//$'\n'/ · }"
+	} > "$dest.info"
+	chmod 600 "$dest.info"
+	echo "$dest"
+}
+
+# Devuelve un archivo de la cuarentena a donde estaba. Si allí ya hay otro
+# con ese nombre, no lo pisa: lo deja como "nombre (restaurado)".
+restore() {
+	local q=$1 info=$1.info origen modo dest
+	[ -e "$q" ] || return 1
+	origen=$(sed -n 's/^origen64=//p' "$info" 2>/dev/null | base64 -d 2>/dev/null)
+	[ -n "$origen" ] || origen=$(sed -n 's/^origen=//p' "$info" 2>/dev/null)
+	modo=$(sed -n 's/^modo=//p' "$info" 2>/dev/null)
+	[ -n "$origen" ] || origen="$DESCARGAS/$(basename "$q" | sed -E 's/^[0-9]{8}-[0-9]{6}_//')"
+	dest=$origen
+	if [ -e "$dest" ]; then
+		local dir=${origen%/*} nom=${origen##*/}
+		if [[ $nom == ?*.* ]]; then
+			dest="$dir/${nom%.*} ($(t restaurado)).${nom##*.}"
+		else
+			dest="$dir/$nom ($(t restaurado))"
+		fi
+		[ -e "$dest" ] && dest="$dir/$nom ($(t restaurado) $RANDOM)"
+	fi
+	mkdir -p -- "$(dirname -- "$dest")" || return 1
+	chmod "${modo:-644}" -- "$q" 2>/dev/null || chmod 644 -- "$q"
+	if ! mv -n -- "$q" "$dest" || [ -e "$q" ]; then
+		chmod 000 -- "$q"
+		return 1
+	fi
+	rm -f -- "$info"
+	echo "$dest"
+}
+
+# Consulta el hash en VirusTotal. Imprime "<maliciosos>|<texto>".
+# maliciosos = -1 si no hay dato (desconocido, sin clave, límite, error).
+vt_lookup() {
+	local hash=$1
+	[ "$ANONIMO" = si ] && { echo "-1|$(t vt_anonimo)"; return; }
+	[ -s "$VT_KEY_FILE" ] || { echo "-1|$(t vt_sinclave)"; return; }
+	(
+		flock 9
+		now=$(date +%s)
+		last=$(cat "$STATE/vt-last" 2>/dev/null || echo 0)
+		wait=$((last + VT_INTERVAL - now))
+		[ $wait -gt 0 ] && sleep $wait
+
+		day="$STATE/vt-count-$(date +%F)"
+		count=$(cat "$day" 2>/dev/null || echo 0)
+		if [ "$count" -ge $VT_DAILY_MAX ]; then
+			echo "-1|$(t vt_limdia)"
+			exit
+		fi
+		rm -f "$STATE"/vt-count-*
+		echo $((count + 1)) > "$day"
+
+		# La clave va por un descriptor, no en la línea de comandos (no sale en ps)
+		resp=$(curl -sS -m 30 -w '\n%{http_code}' \
+			-H @<(printf 'x-apikey: %s\n' "$(tr -d '[:space:]' < "$VT_KEY_FILE")") \
+			"https://www.virustotal.com/api/v3/files/$hash" 2>&1)
+		date +%s > "$STATE/vt-last"
+		code=${resp##*$'\n'}
+		body=${resp%$'\n'*}
+
+		case "$code" in
+			200)
+				echo "$body" | jq -r '.data.attributes as $a
+					| $a.last_analysis_stats as $s
+					| ($s.malicious + $s.suspicious + $s.undetected + $s.harmless) as $t
+					| "\($s.malicious)|VT \($s.malicious)/\($t)"
+					  + (($a.popular_threat_classification.suggested_threat_label // "")
+					     | if . != "" then " (\(.))" else "" end)' ;;
+			404) echo "-1|$(t vt_desconocido)" ;;
+			401|403) echo "-1|$(t vt_clave)" ;;
+			429) echo "-1|$(t vt_limite)" ;;
+			*) echo "-1|$(t vt_error "$code")" ;;
+		esac
+	) 9>"$STATE/vt.lock"
+}
+
+# De dónde se descargó: el atributo user.xdg.origin.url si existe y, si no,
+# el historial de descargas de Chrome, Chromium, Brave, Edge, Vivaldi o
+# Firefox. Se lee una copia en una carpeta privada que se borra enseguida y
+# solo se busca la ruta exacta del archivo. Imprime la URL o nada.
+origen() {
+	python3 -I - "$1" "$HOME" 2>/dev/null <<'PY'
+import glob, os, shutil, sqlite3, sys, tempfile
+from urllib.parse import unquote
+f, home = os.path.realpath(sys.argv[1]), sys.argv[2]
+try:
+    print(os.getxattr(f, "user.xdg.origin.url").decode())
+    sys.exit()
+except OSError:
+    pass
+
+bases = [home + "/.config", home + "/.config/BraveSoftware"]
+bases += glob.glob(home + "/.var/app/*/config") + glob.glob(home + "/.var/app/*/config/BraveSoftware")
+bases += glob.glob(home + "/snap/*/common/.config") + glob.glob(home + "/snap/*/current/.config")
+chrome = [h for b in bases for h in glob.glob(b + "/*/*/History")]
+firefox = (glob.glob(home + "/.mozilla/firefox/*/places.sqlite") +
+           glob.glob(home + "/.var/app/org.mozilla.firefox/.mozilla/firefox/*/places.sqlite") +
+           glob.glob(home + "/snap/firefox/common/.mozilla/firefox/*/places.sqlite"))
+tmp = tempfile.mkdtemp()
+
+def abre(db):
+    c = os.path.join(tmp, "h.db")
+    for extra in ("", "-wal"):   # Firefox guarda lo más reciente en el -wal
+        if os.path.exists(db + extra):
+            shutil.copyfile(db + extra, c + extra)
+    return sqlite3.connect("file:%s?mode=ro" % c, uri=True)
+
+def busca():
+    for db in chrome:
+        try:
+            r = abre(db).execute(
+                "select c.url from downloads d join downloads_url_chains c on c.id = d.id "
+                "where d.target_path = ? order by d.start_time desc, c.chain_index desc limit 1", (f,)).fetchone()
+            if r:
+                return r[0]
+        except Exception:
+            pass
+    for db in firefox:
+        try:
+            for contenido, url in abre(db).execute(
+                    "select a.content, p.url from moz_annos a join moz_anno_attributes n on n.id = a.anno_attribute_id "
+                    "join moz_places p on p.id = a.place_id where n.name = 'downloads/destinationFileURI' "
+                    "order by a.dateAdded desc limit 2000"):
+                if unquote(contenido[7:] if contenido.startswith("file://") else contenido) == f:
+                    return url
+        except Exception:
+            pass
+
+try:
+    url = busca()
+    if url:
+        print(url)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+PY
+}
+
+# Comprueba en URLhaus la URL de origen. Solo http(s), solo en modo normal y
+# con la clave de abuse.ch. Imprime "<1 si está marcada>|<texto>".
+urlhaus_lookup() {
+	local url=$1 body
+	[[ $url =~ ^https?:// ]] && [ "$ANONIMO" != si ] && [ -s "$ABUSECH_KEY_FILE" ] || return
+	body=$(curl -sS -m 15 -H @<(printf 'Auth-Key: %s\n' "$(tr -d '[:space:]' < "$ABUSECH_KEY_FILE")") \
+		--data-urlencode "url@-" https://urlhaus-api.abuse.ch/v1/url/ 2>/dev/null <<< "$url")
+	[ "$(echo "$body" | jq -r '.query_status // empty' 2>/dev/null)" = ok ] || return
+	echo "1|URLhaus: $(echo "$body" | jq -r '[.threat // "malware", .url_status // empty] | map(select(. != "")) | join(", ")')"
+}
+
+apply_action() {
+	local action=$1 f=$2 hash=$3 motivo=$4 dest
+	case "$action" in
+		cuarentena)
+			[ -f "$f" ] && dest=$(quarantine "$f" "$motivo" "$hash") && log "ACCION cuarentena $f -> $dest" ;;
+		restaurar)
+			dest=$(restore "$f") && log "ACCION restaurar $f -> $dest" && echo "$dest" ;;
+		papelera)
+			[ -f "$f" ] && gio trash -- "$f" && log "ACCION papelera $f" ;;
+		abrir)
+			{ nautilus --select "$f" || xdg-open "$(dirname -- "$f")"; } >/dev/null 2>&1 &
+			log "ACCION abrir $f" ;;
+		ignorar)
+			[ -f "$f" ] || return
+			[ -n "$hash" ] || hash=$(sha256sum < "$f" | cut -d' ' -f1)
+			echo "$hash  $f" >> "$IGNORED"
+			log "ACCION ignorar $f ($hash)" ;;
+		*)
+			log "ACCION ninguna (notificación cerrada) $f" ;;
+	esac
+}
+
+# Consulta las fuentes públicas de IOC. Imprime "<fuentes que lo marcan>|<texto>".
+intel_lookup() {
+	local hash=$1 file=$2 hits=0 resp code body txt circl_parents=0
+	local -a parts=()
+
+	# CIRCL hashlookup: solo informativo. Su marca "KnownMalicious" no es fiable
+	# (marca licencias y librerías que venían dentro de alguna muestra), pero el
+	# número de paquetes en los que aparece sirve para reconocer archivos comunes.
+	resp=$(curl -sS -m 30 "${RED[@]}" -w '\n%{http_code}' "https://hashlookup.circl.lu/lookup/sha256/$hash" 2>/dev/null)
+	code=${resp##*$'\n'}; body=${resp%$'\n'*}
+	# Sin respuesta en modo anónimo: Tor no está. No se prueba sin Tor.
+	if [ "$ANONIMO" = si ] && [ "${code:-000}" = 000 ]; then
+		echo "0|$(t tor_no)"
+		return
+	fi
+	if [ "$code" = 200 ]; then
+		circl_parents=$(echo "$body" | jq -r '."hashlookup:parent-total" // (.parents // [] | length)' 2>/dev/null)
+		[[ $circl_parents =~ ^[0-9]+$ ]] || circl_parents=0
+		txt=$(echo "$body" | jq -r '.KnownMalicious // empty')
+		if [ "$circl_parents" -ge $CIRCL_COMMON ]; then
+			parts+=("$(t circl_comun "$circl_parents")")
+		elif [ -n "$txt" ]; then
+			parts+=("$(t circl_mal "$txt")")
+		else
+			parts+=("$(t circl_conocido)")
+		fi
+	fi
+
+	# AlienVault OTX: pulsos que contienen el hash
+	local -a otx_hdr=()
+	[ "$ANONIMO" != si ] && [ -s "$OTX_KEY_FILE" ] && otx_hdr=(-H @<(printf 'X-OTX-API-KEY: %s\n' "$(tr -d '[:space:]' < "$OTX_KEY_FILE")"))
+	body=$(curl -sS -m 30 -f "${RED[@]}" "${otx_hdr[@]}" "https://otx.alienvault.com/api/v1/indicators/file/$hash/general" 2>/dev/null)
+	if [ -n "$body" ]; then
+		local n name
+		n=$(echo "$body" | jq -r '.pulse_info.count // 0' 2>/dev/null)
+		if [[ $n =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ]; then
+			name=$(echo "$body" | jq -r '.pulse_info.pulses[0].name // empty' | cut -c1-60)
+			[ "$n" -ge $OTX_MIN ] && [ "$circl_parents" -lt $CIRCL_COMMON ] && hits=$((hits + 1))
+			parts+=("$(t otx_pulsos "$n")${name:+: $name}")
+		fi
+	fi
+
+	# abuse.ch: MalwareBazaar y ThreatFox (necesitan clave, así que no en modo anónimo)
+	if [ "$ANONIMO" != si ] && [ -s "$ABUSECH_KEY_FILE" ]; then
+		local key
+		key=$(tr -d '[:space:]' < "$ABUSECH_KEY_FILE")
+
+		body=$(curl -sS -m 15 -H @<(printf 'Auth-Key: %s\n' "$key") \
+			-d "query=get_info&hash=$hash" https://mb-api.abuse.ch/api/v1/ 2>/dev/null)
+		case "$(echo "$body" | jq -r '.query_status // .error // empty' 2>/dev/null)" in
+			ok)
+				hits=$((hits + 1))
+				parts+=("MalwareBazaar: $(echo "$body" | jq -r --arg sf "$(t sin_familia)" '.data[0] | [.signature // $sf, ((.tags // [])[:3] | join(","))] | map(select(. != "")) | join(" · ")')") ;;
+			Unauthorized|unknown_auth_key) parts+=("$(t mb_clave)") ;;
+		esac
+
+		# ThreatFox: primero el hash como IOC; si no, IOC asociados a esa muestra
+		body=$(curl -sS -m 15 -H @<(printf 'Auth-Key: %s\n' "$key") \
+			-d "{\"query\":\"search_ioc\",\"search_term\":\"$hash\",\"exact_match\":true}" https://threatfox-api.abuse.ch/api/v1/ 2>/dev/null)
+		if [ "$(echo "$body" | jq -r '.query_status // empty' 2>/dev/null)" = no_result ]; then
+			body=$(curl -sS -m 15 -H @<(printf 'Auth-Key: %s\n' "$key") \
+				-d "{\"query\":\"search_hash\",\"hash\":\"$hash\"}" https://threatfox-api.abuse.ch/api/v1/ 2>/dev/null)
+		fi
+		case "$(echo "$body" | jq -r '.query_status // .error // empty' 2>/dev/null)" in
+			ok)
+				hits=$((hits + 1))
+				parts+=("ThreatFox: $(echo "$body" | jq -r '[.data[] | .malware_printable] | unique | join(", ")')") ;;
+			Unauthorized|unknown_auth_key) parts+=("$(t tf_clave)") ;;
+		esac
+	fi
+
+	# OpenSourceMalware: paquetes y dependencias que contenga el archivo
+	if [ "$ANONIMO" != si ] && [ -n "$file" ]; then
+		local osm
+		osm=$(osm_scan_file "$file")
+		if [ -n "$osm" ]; then
+			hits=$((hits + ${osm%%|*}))
+			parts+=("${osm#*|}")
+		fi
+	fi
+
+	local IFS=';'
+	txt="${parts[*]}"
+	echo "$hits|${txt//;/; }"
+}
+
+# --- OpenSourceMalware: paquetes, dependencias, dominios… (no busca por hash) ---
+
+# Consulta un recurso en OSM. Imprime "<1 si malicioso>|<texto>".
+osm_check() {
+	local type=$1 id=$2 eco=$3 ver=$4 body mal
+	# En modo anónimo nunca se usa una clave, ni aunque se pida a mano
+	[ "$ANONIMO" = si ] && { echo "-1|$(t osm_anonimo)"; return; }
+	[ -s "$OSM_KEY_FILE" ] || { echo "-1|$(t osm_sinclave)"; return; }
+	local -a args=(--data-urlencode "report_type=$type" --data-urlencode "resource_identifier=$id")
+	[ -n "$eco" ] && args+=(--data-urlencode "ecosystem=$eco")
+	# HTTP/1.1: su servidor corta a menudo las conexiones HTTP/2
+	body=$(curl -sS --http1.1 -G -m 20 --retry 3 --retry-all-errors --retry-delay 1 \
+		-H @<(printf 'Authorization: Bearer %s\n' "$(tr -d '[:space:]' < "$OSM_KEY_FILE")") \
+		"${args[@]}" "$OSM_API/check-malicious" 2>/dev/null)
+	mal=$(echo "$body" | jq -r '.malicious | tostring' 2>/dev/null)
+
+	local label="${eco:+$eco/}$id${ver:+@$ver}"
+	case "$mal" in
+		true)
+			local sev versions
+			sev=$(echo "$body" | jq -r '.details.severity_level // "?"')
+			versions=$(echo "$body" | jq -r '.details.version_info // empty')
+			if [ -n "$ver" ] && [ -n "$versions" ] && ! grep -Fqw -- "$ver" <<< "${versions//,/ }"; then
+				echo "0|$(t osm_noafect "$label" "$versions")"
+			else
+				echo "1|$(t osm_mal "$label" "$sev")${versions:+$(t osm_versiones "$versions")}"
+			fi ;;
+		false) echo "0|" ;;
+		*) echo "-1|$(t osm_error "$label")" ;;
+	esac
+}
+
+# Normaliza nombres de PyPI (PEP 503)
+pypi_name() { tr '[:upper:]' '[:lower:]' | sed -E 's/[-_.]+/-/g'; }
+
+# Lectores de manifiestos: leen el contenido por stdin e imprimen
+# "package<TAB>nombre<TAB>ecosistema<TAB>versión" por dependencia.
+deps_package_json() {
+	jq -r '[.dependencies, .devDependencies, .optionalDependencies, .peerDependencies]
+		| map(select(. != null) | keys[]) | unique[] | "package\t\(.)\tnpm\t"' 2>/dev/null
+}
+
+deps_package_lock() {
+	jq -r '(.packages // {}) | to_entries[] | select(.key != "")
+		| "package\t\(.key | sub(".*node_modules/"; ""))\tnpm\t\(.value.version // "")"' 2>/dev/null
+}
+
+deps_requirements() {
+	sed -e 's/#.*//' -e 's/;.*//' | grep -vE '^\s*(-|$)' | grep -v '://' |
+	while IFS= read -r line; do
+		local name ver
+		name=$(sed -nE 's/^\s*([A-Za-z0-9][A-Za-z0-9._-]*).*/\1/p' <<< "$line" | pypi_name)
+		ver=$(sed -nE 's/.*==\s*([^ ,]+).*/\1/p' <<< "$line")
+		[ -n "$name" ] && printf 'package\t%s\tpypi\t%s\n' "$name" "$ver"
+	done
+}
+
+deps_pyproject() {
+	python3 -I -c '
+import re, sys, tomllib
+try:
+    d = tomllib.loads(sys.stdin.read())
+except Exception:
+    sys.exit()
+names = set()
+p = d.get("project", {})
+for dep in p.get("dependencies", []):
+    names.add(dep)
+for group in p.get("optional-dependencies", {}).values():
+    names.update(group)
+poetry = d.get("tool", {}).get("poetry", {})
+names.update(k for k in poetry.get("dependencies", {}) if k != "python")
+for g in poetry.get("group", {}).values():
+    names.update(g.get("dependencies", {}))
+for n in names:
+    m = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", n)
+    if m:
+        print(re.sub(r"[-_.]+", "-", m.group(0).lower()))
+' | while IFS= read -r n; do printf 'package\t%s\tpypi\t\n' "$n"; done
+}
+
+deps_from_manifest() {
+	case "${1##*/}" in
+		package.json) deps_package_json ;;
+		package-lock.json) deps_package_lock ;;
+		requirements*.txt) deps_requirements ;;
+		pyproject.toml) deps_pyproject ;;
+	esac
+}
+
+is_manifest() {
+	case "${1##*/}" in
+		package.json|package-lock.json|requirements*.txt|pyproject.toml) return 0 ;;
+	esac
+	return 1
+}
+
+# Lista lo que se puede consultar en OSM a partir de un archivo.
+osm_targets() {
+	local f=$1 base=${1##*/} members m n=0
+	case "$f" in */node_modules/*) return ;; esac
+
+	if is_manifest "$f"; then
+		# shellcheck disable=SC2094  # solo se lee: el nombre indica el formato
+		deps_from_manifest "$f" < "$f"
+		return
+	fi
+
+	case "$base" in
+		*.whl)
+			# nombre-versión-python-abi-plataforma.whl
+			local name=${base%%-*} rest=${base#*-}
+			printf 'package\t%s\tpypi\t%s\n' "$(pypi_name <<< "$name")" "${rest%%-*}"
+			return ;;
+		*.vsix)
+			unzip -p -- "$f" extension/package.json 2>/dev/null |
+				jq -r '"package\t\(.publisher).\(.name)\t\t\(.version // "")"' 2>/dev/null
+			return ;;
+		*.tgz|*.tar.gz|*.tar|*.tar.bz2|*.tar.xz)
+			[ "$(stat -c %s -- "$f")" -le $ARCHIVE_MAX ] || return
+			# Nombres que empiezan por - fuera: tar o unzip los tomarían por opciones
+			members=$(tar -tf "$f" 2>/dev/null | grep -v '^-' | head -n 20000) || return
+			# Paquete npm (npm pack) o sdist de PyPI
+			if grep -qx 'package/package.json' <<< "$members"; then
+				tar -xOf "$f" -- package/package.json 2>/dev/null |
+					jq -r '"package\t\(.name)\tnpm\t\(.version // "")"' 2>/dev/null
+			fi
+			m=$(grep -m1 -E '^[^/]+/PKG-INFO$' <<< "$members")
+			if [ -n "$m" ]; then
+				tar -xOf "$f" -- "$m" 2>/dev/null | awk -F': ' '
+					/^Name: /{n=$2} /^Version: /{v=$2} END{if(n) printf "package\t%s\tpypi\t%s\n", n, v}' |
+					{ IFS=$'\t' read -r t nm eco v && printf '%s\t%s\t%s\t%s\n' "$t" "$(pypi_name <<< "$nm")" "$eco" "$v"; }
+			fi
+			# Manifiestos dentro (repo descargado como tarball)
+			grep -E '(^|/)(package\.json|package-lock\.json|requirements[^/]*\.txt|pyproject\.toml)$' <<< "$members" |
+				grep -v -e '/node_modules/' -e '^package/package.json$' | head -n 5 |
+				while IFS= read -r m; do tar -xOf "$f" -- "$m" 2>/dev/null | deps_from_manifest "$m"; done
+			return ;;
+		*.zip)
+			# Repo descargado como zip (p. ej. "Code → Download ZIP" de GitHub)
+			members=$(unzip -Z1 -- "$f" 2>/dev/null | grep -v '^-' | head -n 20000) || return
+			grep -E '(^|/)(package\.json|package-lock\.json|requirements[^/]*\.txt|pyproject\.toml)$' <<< "$members" |
+				grep -v '/node_modules/' | head -n 5 |
+				while IFS= read -r m; do unzip -p -- "$f" "$m" 2>/dev/null | deps_from_manifest "$m"; done
+			return ;;
+	esac
+}
+
+# Revisa en OSM todo lo extraído de un archivo, en paralelo.
+# Imprime "<coincidencias>|<texto>".
+osm_scan_file() {
+	local f=$1 targets total hits=0 line
+	[ -s "$OSM_KEY_FILE" ] || return
+	targets=$(osm_targets "$f" | awk -F'\t' '$2 != "" && $2 != "null"' | sort -u)
+	[ -n "$targets" ] || return
+	total=$(wc -l <<< "$targets")
+
+	local results
+	results=$(
+		head -n $OSM_MAX <<< "$targets" | while IFS=$'\t' read -r type id eco ver; do
+			while [ "$(jobs -rp | wc -l)" -ge $OSM_PARALLEL ]; do wait -n; done
+			osm_check "$type" "$id" "$eco" "$ver" &
+		done
+		wait
+	)
+
+	local -a parts=()
+	local errors=0
+	while IFS= read -r line; do
+		case "${line%%|*}" in
+			1) hits=$((hits + 1)); parts+=("${line#*|}") ;;
+			-1) errors=$((errors + 1)) ;;
+			*) [ -n "${line#*|}" ] && parts+=("${line#*|}") ;;
+		esac
+	done <<< "$results"
+
+	if [ $hits -eq 0 ] && [ $errors -eq 0 ] && [ ${#parts[@]} -eq 0 ]; then
+		parts=("$(t osm_ninguno "$total")")
+	fi
+	[ $errors -gt 0 ] && parts+=("$(t osm_fallidas "$errors")")
+	[ "$total" -gt $OSM_MAX ] && parts+=("$(t osm_solo "$OSM_MAX" "$total")")
+
+	local IFS=';'
+	echo "$hits|${parts[*]}"
+}
+
+# YARA dentro de .zip (también .jar, .apk, .docx…) y .tar comprimidos. No se
+# fía de los tamaños que declara el comprimido: copia cada archivo interno
+# contando los bytes de verdad, con tope por archivo, tope total y como mucho
+# 2000 archivos, a una carpeta privada con nombres numerados (una ruta como
+# ../../ no puede salir de ella). Luego un solo YARA sobre esa carpeta.
+yara_dentro() {
+	local f=$1 magia tmp r
+	[ -r "$YARA_RULES" ] || return
+	magia=$(head -c 6 -- "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+	case "$magia" in
+		504b0304*|1f8b*|fd377a585a00|425a68*) ;;
+		*) [ "$(dd if="$f" bs=1 skip=257 count=5 2>/dev/null)" = ustar ] || return ;;
+	esac
+	tmp=$(mktemp -d) || return
+	python3 -I - "$f" "$tmp" "$ARCHIVE_MAX" "$YARA_MAX" 2>/dev/null <<'PY'
+import sys, tarfile, zipfile
+f, tmp, total, porarchivo = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+def copia(entrada, i):
+    global total
+    tope = min(porarchivo, total)
+    with open("%s/%05d" % (tmp, i), "wb") as out:
+        while tope > 0:
+            trozo = entrada.read(min(65536, tope))
+            if not trozo:
+                break
+            out.write(trozo)
+            tope -= len(trozo)
+            total -= len(trozo)
+if zipfile.is_zipfile(f):
+    with zipfile.ZipFile(f) as z:
+        for i, m in enumerate([m for m in z.infolist() if not m.is_dir()][:2000]):
+            if total <= 0:
+                break
+            try:
+                with z.open(m) as e:
+                    copia(e, i)
+            except Exception:
+                pass
+else:
+    with tarfile.open(f) as t:
+        i = 0
+        for m in t:
+            if i >= 2000 or total <= 0:
+                break
+            if m.isfile():
+                e = t.extractfile(m)
+                if e:
+                    copia(e, i)
+                    i += 1
+PY
+	r=$(timeout "$YARA_TIMEOUT" yara -r -C -w -p 2 "$YARA_RULES" "$tmp" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd, -)
+	rm -rf -- "$tmp"
+	[ -n "$r" ] && t yara_dentro "$r"
+}
+
+# Vídeo, audio o imagen de verdad, mirando el contenido y no la extensión:
+# una película de 2 GB que no se puede analizar por tamaño no merece aviso,
+# pero un .mkv que en realidad es un ejecutable sí.
+es_multimedia() {
+	case "$(file -b --mime-type -- "$1" 2>/dev/null)" in
+		video/*|audio/*|image/*) return 0 ;;
+	esac
+	return 1
+}
+
+# Notificación con botones; tú decides qué hacer con el archivo.
+ask() {
+	local f=$1 title=$2 body=$3 hash=$4 urgencia=${5:-critical} choice
+	choice=$(notify-send -u "$urgencia" -a "$(t g_titulo)" -i security-high --wait \
+		-A cuarentena="$(t b_cuarentena)" -A papelera="$(t b_papelera)" \
+		-A abrir="$(t b_abrir)" -A ignorar="$(t b_ignorar)" \
+		"$title" "$(markup_escape <<< "$body")")
+	apply_action "$choice" "$f" "$hash" "$title: $body"
+}
+
+# Tras el análisis local: busca de dónde vino y, si están activadas, consulta
+# las fuentes online. Si algo lo marca, o no se pudo analizar, pregunta.
+# Va en segundo plano para que la cola de VT no frene la vigilancia.
+decide() {
+	local f=$1 hash=$2 sig=$3 yara=$4 noan=$5
+	local url vt="-1|" vt_mal vt_txt="" intel="0|" intel_hits intel_txt uh="" title lines urgencia=critical
+	url=$(origen "$f")
+	if [ "$ONLINE" = si ]; then
+		intel=$(intel_lookup "$hash" "$f")
+		vt=$(vt_lookup "$hash")
+		uh=$(urlhaus_lookup "$url")
+	fi
+	intel_hits=${intel%%|*}
+	intel_txt=${intel#*|}
+	[ -n "$intel_txt" ] && log "IOC $intel_txt $f"
+	vt_mal=${vt%%|*}
+	vt_txt=${vt#*|}
+	[[ $vt_mal =~ ^-?[0-9]+$ ]] || vt_mal=-1
+	[ -n "$vt_txt" ] && log "VT $vt_txt $f"
+	[ -n "$uh" ] && log "${uh#*|} $url"
+
+	if [ -n "$sig" ]; then
+		title=$(t n_malware)
+	elif [ -n "$yara" ] || [ "$vt_mal" -ge $VT_MIN ] || [ "$intel_hits" -gt 0 ] || [ -n "$uh" ]; then
+		title=$(t n_sospechoso)
+	elif [ -n "$noan" ] && ! es_multimedia "$f"; then
+		title=$(t n_noan)
+		urgencia=normal
+	else
+		return
+	fi
+	# La URL de origen solo se apunta cuando hay aviso: apuntarla siempre sería
+	# copiar en el registro todo el historial de descargas
+	[ -n "$url" ] && log "ORIGEN $url $f"
+	lines=$(basename "$f")
+	[ -n "$sig" ] && lines+=$'\n'"ClamAV: $sig"
+	[ -n "$yara" ] && lines+=$'\n'"YARA: $yara"
+	[ -n "$noan" ] && lines+=$'\n'"$noan"
+	[ -n "$url" ] && lines+=$'\n'"$(t descargado "${url:0:120}")"
+	[ -n "$uh" ] && lines+=$'\n'"${uh#*|}"
+	[ -n "$vt_txt" ] && lines+=$'\n'"$vt_txt"
+	[ -n "$intel_txt" ] && lines+=$'\n'"${intel_txt//; /$'\n'}"
+	# En segundo plano: esperar tu respuesta no debe ocupar hueco de la vigilancia
+	ask "$f" "$title" "$lines" "$hash" "$urgencia" &
+}
+
+scan_file() {
+	local f=$1 interactive=$2 use_vt=$3 use_intel=$4
+	[ -f "$f" ] || return 0
+
+	local hash
+	hash=$(sha256sum < "$f" | cut -d' ' -f1)
+	if grep -q "^$hash " "$IGNORED"; then
+		[ "$interactive" = 1 ] && out IGNORADO "$f" "$(t ignorado)"
+		return 0
+	fi
+
+	local clam yara rc sig="" size notes="" noan=""
+	size=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
+	clam=$(clamdscan --fdpass --no-summary --infected -- "$f" 2>&1)
+	rc=$?
+	if [ $rc -eq 2 ] && grep -qiE "can't connect|connection refused|no such file or directory.*clamd" <<< "$clam"; then
+		# clamd caído: usar clamscan directamente (lento: carga las firmas)
+		clam=$(clamscan --no-summary --infected -- "$f" 2>&1)
+		rc=$?
+	fi
+	[ $rc -eq 1 ] && sig=$(echo "$clam" | sed -n 's/.*: \(.*\) FOUND$/\1/p' | head -1)
+	# clamd da por limpio, sin analizarlo, lo que supera MaxFileSize
+	if [ "$size" -gt "$(clamd_max_bytes)" ] && [ "$size" -gt $YARA_MAX ]; then
+		noan=$(t noan_ambos "$(( $(clamd_max_bytes) / 1024 / 1024 ))")
+		notes+="$(t nota_clam); "
+	elif [ "$size" -gt "$(clamd_max_bytes)" ]; then
+		noan=$(t noan_clam "$(( $(clamd_max_bytes) / 1024 / 1024 ))")
+		notes+="$(t nota_clam); "
+	fi
+
+	yara=""
+	if [ -r "$YARA_RULES" ]; then
+		if [ "$size" -le $YARA_MAX ]; then
+			# Por stdin: YARA imprime la ruta tras la regla, y un nombre con
+			# saltos de línea colaría líneas falsas como si fueran reglas
+			yara=$(yara -C -w -p 2 -a $YARA_TIMEOUT "$YARA_RULES" /dev/stdin < "$f" 2>/dev/null | awk '{print $1}' | paste -sd, -)
+			[ -n "$yara" ] || yara=$(yara_dentro "$f")
+		else
+			notes+="$(t nota_yara); "
+		fi
+	fi
+	notes=${notes%; }
+
+	if [ -n "$sig" ]; then
+		log "INFECTADO clamav=$sig yara=${yara:-none} $f"
+	elif [ -n "$yara" ]; then
+		log "SOSPECHOSO yara=$yara $f"
+	elif [ $rc -ne 0 ]; then
+		log "ERROR $f: $clam"
+	elif [ -n "$noan" ]; then
+		log "NO ANALIZADO ($notes) $f"
+	else
+		log "LIMPIO${notes:+ ($notes)} $f"
+	fi
+
+	if [ "$interactive" = 0 ]; then
+		decide "$f" "$hash" "$sig" "$yara" "$noan" &
+	else
+		report "$f" "$hash" "$sig" "$yara" "$noan" "$notes" "$rc" "$clam" "$use_vt" "$use_intel"
+	fi
+}
+
+# Análisis a mano desde la terminal: consulta lo que toque online y escribe
+# una línea con el resultado.
+report() {
+	local f=$1 hash=$2 sig=$3 yara=$4 noan=$5 notes=$6 rc=$7 clam=$8 use_vt=$9 use_intel=${10}
+	local vt_txt=""
+	if [ "$use_vt" = 1 ]; then
+		vt_txt=$(vt_lookup "$hash")
+	fi
+	local vt_mal=${vt_txt%%|*}
+	vt_txt=${vt_txt#*|}
+	[[ $vt_mal =~ ^-?[0-9]+$ ]] || vt_mal=-1
+
+	local intel="0|" intel_hits intel_txt
+	[ "$use_intel" = 1 ] && intel=$(intel_lookup "$hash" "$f")
+	intel_hits=${intel%%|*}
+	intel_txt=${intel#*|}
+	[ -n "$intel_txt" ] && log "IOC $intel_txt $f"
+
+	local online=$vt_txt
+	[ -n "$intel_txt" ] && online+="${online:+; }$intel_txt"
+
+	# El origen solo se busca para lo que hay que revisar: leer el historial
+	# del navegador para cada archivo de una carpeta grande sería muy lento
+	local url="" uh=""
+	if [ -n "$sig" ] || [ -n "$yara" ] || [ -n "$noan" ] || [ "$vt_mal" -ge $VT_MIN ] || [ "$intel_hits" -gt 0 ]; then
+		url=$(origen "$f")
+		[ "$use_intel" = 1 ] && uh=$(urlhaus_lookup "$url")
+		[ -n "$uh" ] && online+="${online:+; }${uh#*|}"
+		[ -n "$url" ] && online+="${online:+; }$(t descargado_cli "${url:0:120}")"
+	fi
+
+	if [ -n "$sig" ]; then
+		out INFECTADO "$f" "$sig${yara:+; YARA: $yara}${online:+; $online}"
+	elif [ -n "$yara" ] || [ "$vt_mal" -ge $VT_MIN ] || [ "$intel_hits" -gt 0 ] || [ -n "$uh" ]; then
+		out SOSPECHOSO "$f" "${yara:+YARA: $yara; }$online"
+	elif [ "$rc" -ne 0 ]; then
+		out ERROR "$f" "$clam"
+	elif [ -n "$noan" ]; then
+		out "NO ANALIZADO" "$f" "$noan${online:+; $online}"
+	else
+		out LIMPIO "$f" "$notes${notes:+${online:+; }}$online"
+	fi
+}
+
+out() {
+	local status=$1 f=$2 detail=${3//$'\n'/ }
+	if [ "$TSV" = 1 ]; then
+		printf '%s\t%s\t%s\n' "$status" "$f" "$detail"
+	else
+		local k=$status
+		[ "$k" = "NO ANALIZADO" ] && k=NOAN
+		echo "$(t "e_$k"): $f${detail:+ · $detail}"
+	fi
+}
+
+# Descargas a medio terminar de navegadores, gestores de torrents, etc.
+is_partial() {
+	case "$1" in
+		*.crdownload|*.part|*.partial|*.download|*.tmp|*.!qB|*.opdownload|*.aria2|*/.*) return 0 ;;
+	esac
+	return 1
+}
+
+ESTABLE=${ESCANEAR_ESTABLE:-30}   # segundos sin cambios para dar por terminado un archivo
+
+# La vigilancia tiene dos partes. Quien escucha a inotify solo apunta los
+# archivos en una cola. Un único proceso, cola_worker, la repasa cada pocos
+# segundos y analiza lo que ya está terminado. Así un torrent que se escribe
+# a trozos se analiza una sola vez y entero, y mil archivos que llegan a la
+# vez no son mil procesos esperando.
+#
+# Lo que llega renombrado desde un .part o .crdownload ya está completo y se
+# analiza enseguida. Lo que se escribe directamente espera a llevar ESTABLE
+# segundos sin cambiar.
+apunta() {
+	local cuando=$1 f=$2
+	is_partial "$f" && return
+	{ flock 8; printf '%s|%s\0' "$cuando" "$f" >> "$COLA"; } 8>"$COLA.lock"
+}
+
+cola_worker() {
+	local -A visto=() pendiente=()
+	local e f id edad
+	while sleep 5; do
+		{
+			flock 8
+			while IFS= read -r -d '' e; do pendiente[${e#*|}]=${e%%|*}; done < "$COLA"
+			: > "$COLA"
+		} 8>"$COLA.lock"
+		for f in "${!pendiente[@]}"; do
+			if ! id=$(stat -c '%Y %s' -- "$f" 2>/dev/null); then
+				unset 'pendiente[$f]'
+				continue
+			fi
+			edad=$(( $(date +%s) - ${id%% *} ))
+			[ "${pendiente[$f]}" = espera ] && [ $edad -lt "$ESTABLE" ] && continue
+			unset 'pendiente[$f]'
+			[ "${visto[$f]}" = "$id" ] && continue
+			visto[$f]=$id
+			[ ${#visto[@]} -gt 5000 ] && visto=()
+			# Como mucho WATCH_PARALLEL consultas online a la vez
+			while [ "$(jobs -rp | wc -l)" -ge $WATCH_PARALLEL ]; do wait -n; done
+			scan_file "$f" 0
+		done
+	done
+}
+
+watch_dir() {
+	local -a dirs=()
+	if [ -n "$1" ]; then
+		dirs=("$1")
+	else
+		mapfile -t dirs < <(sed -n 's/^vigilar=//p' "$CONF/ajustes" 2>/dev/null)
+		[ ${#dirs[@]} -gt 0 ] || dirs=("$DESCARGAS")
+	fi
+	local d ok=()
+	for d in "${dirs[@]}"; do [ -d "$d" ] && ok+=("$d"); done
+	[ ${#ok[@]} -gt 0 ] || { log "Ninguna carpeta que vigilar: ${dirs[*]}"; return 1; }
+	log "Vigilando ${ok[*]}"
+
+	COLA=$STATE/cola
+	: > "$COLA"
+	cola_worker &
+	# Al parar, que no se queden sueltos ni el inotifywait ni el que analiza
+	trap 'pkill -P $$; exit' TERM INT
+	trap 'pkill -P $$' EXIT
+
+	# Evento y ruta separados por NUL: un nombre con saltos de línea no rompe la lectura
+	inotifywait -m -r -q -e close_write -e moved_to -e create \
+		--format '%e%0%w%f%0' --no-newline -- "${ok[@]}" |
+	while IFS= read -r -d '' ev && IFS= read -r -d '' f; do
+		if [ -d "$f" ]; then
+			# Carpeta creada o movida dentro: inotify no avisa de lo que ya trae
+			# (al copiar desde otro disco, los archivos llegan antes de vigilarla)
+			while IFS= read -r -d '' g; do apunta espera "$g"; done < <(find "$f" -type f -print0)
+		elif [[ $ev == MOVED_TO* ]]; then
+			apunta ahora "$f"
+		elif [[ $ev == CLOSE_WRITE* ]]; then
+			apunta espera "$f"
+		fi
+	done &
+	# Esperar con wait, y no en primer plano, deja que la orden de parar
+	# llegue enseguida y recoja a todos los procesos hijos
+	wait
+}
+
+if [ "$1" = "--vigilar" ]; then
+	watch_dir "$2"
+	exit
+fi
+
+if [ "$1" = "--osm" ]; then
+	[ $# -ge 3 ] || { t uso_osm; echo; exit 1; }
+	res=$(osm_check "$2" "$3" "$4" "$5")
+	txt=${res#*|}
+	case "${res%%|*}" in
+		1) echo "⚠ ${txt#OSM: }" ;;
+		0) echo "${txt:-$(t osm_noaparece "${4:+$4/}$3")}" ;;
+		*) echo "$txt"; exit 2 ;;
+	esac
+	exit
+fi
+
+if [ "$1" = "--accion" ]; then
+	action=$2
+	shift 2
+	case "$action" in cuarentena|papelera|ignorar|restaurar) ;; *) t accion_mala "$action"; echo; exit 1 ;; esac
+	for f in "$@"; do apply_action "$action" "$f" "" "${ESCANEAR_MOTIVO:-}"; done
+	exit
+fi
+
+use_vt=0
+use_intel=0
+[ "$ONLINE" = si ] && { use_vt=1; use_intel=1; }
+TSV=0
+while [ "${1#--}" != "$1" ]; do
+	case "$1" in
+		--online) use_vt=1; use_intel=1 ;;
+		--sin-vt) use_vt=0 ;;
+		--offline) use_vt=0; use_intel=0 ;;
+		--tsv) TSV=1 ;;
+		*) t opcion_mala "$1"; echo; exit 1 ;;
+	esac
+	shift
+done
+
+if [ $# -eq 0 ]; then
+	t uso
+	exit 1
+fi
+
+for target in "$@"; do
+	if [ -d "$target" ]; then
+		find "$target" -type f -print0 | while IFS= read -r -d '' f; do scan_file "$f" 1 $use_vt $use_intel; done
+	else
+		scan_file "$target" 1 $use_vt $use_intel
+	fi
+done

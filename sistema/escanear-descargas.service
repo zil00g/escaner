@@ -1,0 +1,13 @@
+[Unit]
+Description=Escaner: analizar los archivos nuevos de las carpetas vigiladas
+After=graphical-session.target
+
+[Service]
+ExecStart=/opt/escanear/escanear --vigilar
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

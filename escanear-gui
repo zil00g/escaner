@@ -1,0 +1,344 @@
+#!/bin/bash
+# Interfaz gráfica de Escaner: analizar archivos o carpetas, ver la
+# cuarentena, actualizar firmas y reglas, y elegir qué carpetas se vigilan,
+# el idioma y las consultas online.
+
+BASE=$(dirname "$(readlink -f "$0")")
+# shellcheck source=idioma.sh
+. "$BASE/idioma.sh"
+cargar_idioma "$BASE"
+
+CLI=${ESCANEAR_CLI:-$BASE/escanear}
+VERSION=$("$CLI" --version 2>/dev/null)
+CONF="$HOME/.config/escanear"
+ICON=$BASE/escanear.svg
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/escanear/escanear.log"
+QUARANTINE="$HOME/Cuarentena"
+DESCARGAS=$(xdg-user-dir DOWNLOAD 2>/dev/null)
+[ -d "$DESCARGAS" ] || DESCARGAS=$HOME
+umask 077
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+z() { zenity --title="$(t g_titulo)" --window-icon="$ICON" "$@" 2>/dev/null; }
+
+# Escapa texto para meterlo en una ventana que admite marcado
+markup() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# Cambia una clave de los ajustes sin tocar las demás. Con varios valores,
+# deja una línea por cada uno.
+pon_ajuste() {
+	local clave=$1 v
+	shift
+	mkdir -p "$CONF"
+	{
+		grep -v "^$clave=" "$CONF/ajustes" 2>/dev/null
+		for v in "$@"; do printf '%s=%s\n' "$clave" "$v"; done
+	} > "$CONF/ajustes.nuevo" && mv "$CONF/ajustes.nuevo" "$CONF/ajustes"
+}
+
+# --- Actualizar firmas y reglas: pkexec pide la contraseña ---
+update_all() {
+	: > "$TMP/errors"
+	{ pkexec "$BASE/actualizar" --idioma "$IDIOMA" "$@" 2>"$TMP/errors"; echo $? > "$TMP/rc"; echo 100; } |
+		z --progress --pulsate --auto-close --no-cancel --width=420 --text="$(t g_actualizando)"
+
+	case "$(cat "$TMP/rc")" in
+		0) ;;
+		126|127) z --warning --width=420 --text="$(t g_act_cancel)" ;;
+		*) z --warning --width=420 --text="$(t g_act_error "$(sed -n 's/^ERR //p' "$TMP/errors")")" ;;
+	esac
+}
+
+status_text() {
+	local clam yara
+	clam=$(clamdscan --version 2>/dev/null | cut -d/ -f2-)
+	yara=$(date -r /var/lib/yara-forge/core.yarc '+%d/%m/%Y %H:%M' 2>/dev/null)
+	t g_estado "${clam:-?}" "${yara:-?}"
+}
+
+estado() {
+	local k=$1
+	[ "$k" = "NO ANALIZADO" ] && k=NOAN
+	t "e_$k"
+}
+
+# --- Analizar y mostrar resultados ---
+scan() {
+	local -a args=(--tsv)
+	case "$1" in --offline|--online) args+=("$1"); shift ;; esac
+
+	: > "$TMP/result"
+	"$CLI" "${args[@]}" "$@" | tee "$TMP/result" | while IFS=$'\t' read -r st f _; do
+		echo "# $(estado "$st"): $(basename "$f")"
+	done | z --progress --pulsate --auto-close --width=480 --text="$(t g_analizando)"
+	local cancelled=${PIPESTATUS[3]}
+
+	local total found note="" st f d
+	[ "$cancelled" -ne 0 ] && note=$(t g_cancelado)
+	total=$(wc -l < "$TMP/result")
+	found=$(grep -cE '^(INFECTADO|SOSPECHOSO|NO ANALIZADO)' "$TMP/result")
+
+	if [ "$total" -eq 0 ]; then
+		z --info --text="$(t g_ninguno)"
+		return
+	fi
+
+	# Detecciones primero
+	{ grep -E '^(INFECTADO|SOSPECHOSO|NO ANALIZADO)' "$TMP/result"; grep -vE '^(INFECTADO|SOSPECHOSO|NO ANALIZADO)' "$TMP/result"; } |
+		while IFS=$'\t' read -r st f d; do printf '%s\n%s\n%s\n' "$(estado "$st")" "$f" "$d"; done |
+		z --list --width=1000 --height=550 \
+			--text="$(t g_resumen "$total" "$found" "$note")" \
+			--column="$(t col_estado)" --column="$(t col_archivo)" --column="$(t col_detalle)" \
+			--ok-label="$([ "$found" -gt 0 ] && t g_decidir || t g_cerrar)" >/dev/null || return
+
+	[ "$found" -gt 0 ] && decide
+}
+
+decide() {
+	local selected action st f d
+	selected=$(grep -E '^(INFECTADO|SOSPECHOSO|NO ANALIZADO)' "$TMP/result" |
+		while IFS=$'\t' read -r st f d; do printf 'FALSE\n%s\n%s\n%s\n' "$(estado "$st")" "$f" "$d"; done |
+		z --list --checklist --width=1000 --height=450 \
+			--text="$(t g_marca)" \
+			--column="" --column="$(t col_estado)" --column="$(t col_archivo)" --column="$(t col_detalle)" \
+			--print-column=3 --separator=$'\n') || return
+	[ -n "$selected" ] || return
+
+	action=$(z --list --width=380 --height=300 --text="$(t g_quehago)" \
+		--column=id --column="$(t col_accion)" --hide-column=1 --print-column=1 \
+		cuarentena "$(t a_cuarentena)" \
+		papelera "$(t a_papelera)" \
+		ignorar "$(t a_ignorar)" \
+		nada "$(t a_nada)") || return
+	[ "$action" = nada ] && return
+
+	# Uno a uno, para que en la cuarentena quede apuntado el motivo de cada uno
+	local -a files
+	local motivo
+	mapfile -t files <<< "$selected"
+	for f in "${files[@]}"; do
+		motivo=$(while IFS=$'\t' read -r st g d; do [ "$g" = "$f" ] && echo "$(estado "$st"): $d"; done < "$TMP/result")
+		ESCANEAR_MOTIVO=$motivo "$CLI" --accion "$action" "$f"
+	done
+	z --info --width=360 --text="$(t g_hecho "${#files[@]}" "$(t "b_$action")")"
+}
+
+# --- Cuarentena: lista con su ficha y opción de devolver cada archivo ---
+quarantine_menu() {
+	local -a filas=()
+	local q info sel
+	mkdir -p "$QUARANTINE" && chmod 700 "$QUARANTINE"
+	for info in "$QUARANTINE"/*.info; do
+		[ -e "$info" ] || continue
+		q=${info%.info}
+		[ -e "$q" ] || continue
+		filas+=(FALSE "$q" "$(sed -n 's/^fecha=//p' "$info")" "$(sed -n 's/^origen=//p' "$info")" "$(sed -n 's/^motivo=//p' "$info" | cut -c1-120)")
+	done
+	if [ ${#filas[@]} -eq 0 ]; then
+		xdg-open "$QUARANTINE" >/dev/null 2>&1 &
+		return
+	fi
+	sel=$(z --list --checklist --width=1100 --height=450 \
+		--text="$(t q_marca)" \
+		--column="" --column="$(t col_archivo)" --column="$(t col_fecha)" --column="$(t col_estaba)" --column="$(t col_motivo)" \
+		--hide-column=2 --print-column=2 --separator=$'\n' \
+		--ok-label="$(t q_restaurar)" --extra-button="$(t q_abrir)" "${filas[@]}")
+	case "$sel" in
+		"$(t q_abrir)") xdg-open "$QUARANTINE" >/dev/null 2>&1 & return ;;
+		"") return ;;
+	esac
+	local -a lista
+	mapfile -t lista <<< "$sel"
+	z --question --width=420 --ok-label="$(t q_si)" --cancel-label="$(t no)" \
+		--text="$(t q_aviso "${#lista[@]}")" || return
+	"$CLI" --accion restaurar "${lista[@]}" > "$TMP/restaurados"
+	z --info --width=420 --text="$(t q_hecho "$(markup < "$TMP/restaurados")")"
+}
+
+# --- Ajustes ---
+online_menu() {
+	local online anonimo elegido
+	online=$(sed -n 's/^online=//p' "$CONF/ajustes" 2>/dev/null | tail -1)
+	anonimo=$(sed -n 's/^anonimo=//p' "$CONF/ajustes" 2>/dev/null | tail -1)
+	elegido=$(z --list --checklist --width=640 --height=300 \
+		--text="$(t s_texto)" \
+		--column="" --column=id --column="$(t col_opcion)" --hide-column=2 --print-column=2 --separator=" " \
+		"$([ "$online" = si ] && echo TRUE || echo FALSE)" online "$(t s_online)" \
+		"$([ "$anonimo" = si ] && echo TRUE || echo FALSE)" anonimo "$(t s_anonimo)") || return
+	if [[ " $elegido " == *" anonimo "* ]]; then
+		pon_ajuste online si
+		pon_ajuste anonimo si
+	else
+		pon_ajuste online "$([[ " $elegido " == *" online "* ]] && echo si || echo no)"
+		pon_ajuste anonimo no
+	fi
+	systemctl --user try-restart escanear-descargas.service 2>/dev/null
+	if [[ " $elegido " == *" anonimo "* ]] && ! systemctl is-active -q tor; then
+		if z --question --width=440 --ok-label="$(t s_tor)" --cancel-label="$(t s_ahora_no)" \
+			--text="$(t s_tor_texto)"; then
+			pkexec systemctl enable --now tor.service
+		fi
+	fi
+}
+
+folders_menu() {
+	local -a actuales filas=()
+	local d sel nueva
+	mapfile -t actuales < <(sed -n 's/^vigilar=//p' "$CONF/ajustes" 2>/dev/null)
+	[ ${#actuales[@]} -gt 0 ] || actuales=("$DESCARGAS")
+	while true; do
+		filas=()
+		for d in "${actuales[@]}"; do filas+=(TRUE "$d"); done
+		sel=$(z --list --checklist --width=640 --height=380 \
+			--text="$(t v_texto)" \
+			--column="" --column="$(t v_carpeta)" --print-column=2 --separator=$'\n' \
+			--ok-label="$(t v_guardar)" --extra-button="$(t v_anadir)" "${filas[@]}")
+		case $? in
+			0)
+				mapfile -t actuales <<< "$sel"
+				[ -n "${actuales[0]}" ] || actuales=()
+				break ;;
+			*)
+				[ "$sel" = "$(t v_anadir)" ] || return
+				nueva=$(z --file-selection --directory --filename="$HOME/") || continue
+				[[ " ${actuales[*]} " == *" $nueva "* ]] || actuales+=("$nueva") ;;
+		esac
+	done
+	if [ ${#actuales[@]} -eq 0 ]; then
+		pon_ajuste vigilar
+	else
+		pon_ajuste vigilar "${actuales[@]}"
+	fi
+	systemctl --user try-restart escanear-descargas.service 2>/dev/null
+	[ ${#actuales[@]} -gt 0 ] || actuales=("$DESCARGAS")
+	z --info --width=420 --text="$(t v_hecho "$(printf '%s\n' "${actuales[@]}" | markup)")"
+}
+
+language_menu() {
+	local -a filas=(sistema "$(t i_sistema)")
+	local c elegido
+	for c in $IDIOMAS; do
+		filas+=("$c" "$(sed -n 's/^T\[idioma\]="\(.*\)"$/\1/p' "$BASE/idiomas/$c")")
+	done
+	elegido=$(z --list --width=360 --height=380 --text="$(t i_texto)" \
+		--column=id --column="$(t m_idioma)" --hide-column=1 --print-column=1 "${filas[@]}") || return
+	if [ "$elegido" = sistema ]; then
+		pon_ajuste idioma
+	else
+		pon_ajuste idioma "$elegido"
+	fi
+	cargar_idioma "$BASE"
+	systemctl --user try-restart escanear-descargas.service 2>/dev/null
+}
+
+settings_menu() {
+	local elegido
+	while true; do
+		elegido=$(z --list --width=460 --height=300 --text="$(t m_ajustes)" \
+			--column=id --column="$(t col_opcion)" --hide-column=1 --print-column=1 \
+			carpetas "$(t m_carpetas)" \
+			online "$(t m_online)" \
+			idioma "$(t m_idioma)") || return
+		case "$elegido" in
+			carpetas) folders_menu ;;
+			online) online_menu ;;
+			idioma) language_menu ;;
+		esac
+	done
+}
+
+# --- Versión nueva del programa: solo cuando se pide, nunca solo. Se instala
+# únicamente si el paquete viene firmado con la clave de zil00g, cuya huella
+# va fijada aquí; si la firma no cuadra, no se instala nada. ---
+FIRMA=3945777930D51BF1E3FF72290AB730A956D3359D
+REPO=zil00g/escaner
+
+update_program() {
+	local json tag ver notas tar dir
+	json=$(curl -fsS -m 20 "https://api.github.com/repos/$REPO/releases/latest" 2>"$TMP/uperr") ||
+		{ z --warning --width=420 --text="$(t up_error "$(head -c 300 "$TMP/uperr")")"; return; }
+	tag=$(jq -r '.tag_name // empty' <<< "$json")
+	ver=${tag#v}
+	# Solo números y puntos: la versión se usa para formar rutas
+	[[ $ver =~ ^[0-9]+(\.[0-9]+)*$ ]] || ver=""
+	if [ -z "$ver" ] || [ "$(printf '%s\n%s\n' "$VERSION" "$ver" | sort -V | tail -1)" = "$VERSION" ]; then
+		z --info --width=380 --text="$(t up_aldia "$VERSION")"
+		return
+	fi
+	notas=$(jq -r '.body // ""' <<< "$json" | head -c 1500 | markup)
+	z --question --width=520 --ok-label="$(t up_instalar)" --cancel-label="$(t s_ahora_no)" \
+		--text="$(t up_hay "$ver" "$VERSION" "$notas")" || return
+
+	tar=$TMP/escaner-$ver.tar.gz
+	mkdir -m 700 "$TMP/gpg"
+	{
+		echo "# $(t up_descargando)"
+		curl -fsSL -m 120 -o "$tar" "https://github.com/$REPO/releases/download/$tag/escaner-$ver.tar.gz"
+		curl -fsSL -m 60 -o "$tar.asc" "https://github.com/$REPO/releases/download/$tag/escaner-$ver.tar.gz.asc"
+		gpg --homedir "$TMP/gpg" --quiet --import "$BASE/clave-zil00g.asc" 2>/dev/null
+	} | z --progress --pulsate --auto-close --no-cancel --width=420
+	if ! gpg --homedir "$TMP/gpg" --status-fd 1 --verify "$tar.asc" "$tar" 2>/dev/null | grep -qE "^\[GNUPG:\] VALIDSIG .* $FIRMA\$"; then
+		z --error --width=460 --text="$(t up_firma_mal)"
+		return
+	fi
+	mkdir "$TMP/nuevo" && tar -xzf "$tar" -C "$TMP/nuevo" --no-same-owner
+	dir=$TMP/nuevo/escaner-$ver
+	if pkexec "$dir/instalar.sh" > "$TMP/instalado" 2>&1; then
+		systemctl --user try-restart escanear-descargas.service 2>/dev/null
+		z --info --width=420 --text="$(t up_hecho "$ver")"
+	else
+		z --warning --width=460 --text="$(t up_fallo "$(tail -5 "$TMP/instalado" | markup)")"
+	fi
+}
+
+about() {
+	z --info --width=520 --icon="$ICON" --text="$(t ac_texto "$VERSION")"
+}
+
+# --- Inicio. Las firmas y reglas ya se actualizan solas cada día y cada
+# semana, así que al abrir no se pide la contraseña: solo con el botón.
+# Si llegan rutas, al arrastrarlas al icono o desde Nautilus, se analizan ya.
+if [ $# -gt 0 ]; then
+	scan "$@"
+fi
+
+while true; do
+	choice=$(z --list --width=460 --height=480 \
+		--text="$(status_text)" \
+		--column=id --column="$(t m_que)" --hide-column=1 --print-column=1 \
+		archivos "$(t m_archivos)" \
+		carpeta "$(t m_carpeta)" \
+		cuarentena "$(t m_cuarentena)" \
+		ajustes "$(t m_ajustes)" \
+		registro "$(t m_registro)" \
+		actualizar "$(t m_actualizar)" \
+		version "$(t m_version)" \
+		acerca "$(t m_acerca)") || exit 0
+
+	case "$choice" in
+		archivos)
+			elegidos=$(z --file-selection --multiple --separator=$'\n' --filename="$DESCARGAS/") || continue
+			mapfile -t sel <<< "$elegidos"
+			scan "${sel[@]}"
+			;;
+		carpeta)
+			dir=$(z --file-selection --directory --filename="$DESCARGAS/") || continue
+			n=$(find "$dir" -type f | wc -l)
+			if z --question --width=420 --ok-label="$(t si)" --cancel-label="$(t no)" --text="$(t c_pregunta "$n")"; then
+				scan --online "$dir"
+			else
+				scan --offline "$dir"
+			fi
+			;;
+		cuarentena) quarantine_menu ;;
+		ajustes) settings_menu ;;
+		registro)
+			tail -n 500 "$LOG" > "$TMP/log" 2>/dev/null
+			z --text-info --width=1000 --height=600 --filename="$TMP/log"
+			;;
+		actualizar) update_all --forzar ;;
+		version) update_program ;;
+		acerca) about ;;
+	esac
+done

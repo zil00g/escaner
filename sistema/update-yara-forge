@@ -1,0 +1,11 @@
+#!/bin/bash
+set -e
+DIR=/var/lib/yara-forge
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+curl -fsSL -o "$TMP/core.zip" https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip
+unzip -q "$TMP/core.zip" -d "$TMP/x"
+mapfile -d '' reglas < <(find "$TMP/x" -name '*.yar' -print0)
+yarac "${reglas[@]}" "$TMP/core.yarc"
+install -d -m 0755 "$DIR"
+install -m 0644 "$TMP/core.yarc" "$DIR/core.yarc"

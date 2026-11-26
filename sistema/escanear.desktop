@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=Escaner
+GenericName=Antivirus
+GenericName[es]=Antivirus
+GenericName[ru]=Антивирус
+Comment=Scan files with ClamAV, YARA and threat sources
+Comment[es]=Analizar archivos con ClamAV, YARA y fuentes de amenazas
+Comment[pt]=Analisar arquivos com ClamAV, YARA e fontes de ameaças
+Comment[it]=Analizza i file con ClamAV, YARA e fonti di minacce
+Comment[fr]=Analyser des fichiers avec ClamAV, YARA et des sources de menaces
+Comment[de]=Dateien mit ClamAV, YARA und Bedrohungsquellen prüfen
+Comment[ru]=Проверка файлов с ClamAV, YARA и источниками угроз
+Exec=/opt/escanear/escanear-gui %F
+Icon=/opt/escanear/escanear.svg
+Terminal=false
+Categories=System;Security;
+Keywords=antivirus;clamav;yara;virustotal;malware;escaner;scanner;
+StartupNotify=true

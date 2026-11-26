@@ -1,0 +1,69 @@
+#!/bin/bash
+# Actualiza firmas de ClamAV, firmas extra (fangfrisch) y reglas YARA Forge.
+# Se ejecuta como root vía pkexec desde escanear-gui.
+#   actualizar [--idioma xx] [--forzar]   --forzar: descarga YARA Forge aunque sea reciente
+FORCE=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--forzar) FORCE=1 ;;
+		--idioma) export LANGUAGE=$2; shift ;;
+	esac
+	shift
+done
+BASE=$(dirname "$(readlink -f "$0")")
+# shellcheck source=idioma.sh
+. "$BASE/idioma.sh"
+cargar_idioma "$BASE"
+
+STAMPS=/var/lib/escanear
+CLAMD_CONF=/etc/clamav/clamd.conf
+install -d -m 0755 "$STAMPS"
+err=0
+
+# Verdadero si el archivo no existe o tiene más de N minutos
+older_than() { [ ! -e "$1" ] || [ -n "$(find "$1" -mmin +"$2")" ]; }
+
+# Límites de tamaño de clamd: una actualización del paquete puede devolverlos
+# a 25M, y clamd da por limpio sin analizar todo lo que los supera.
+ensure_limits() {
+	local changed=0 kv k v
+	for kv in MaxFileSize=400M MaxScanSize=1000M StreamMaxLength=400M; do
+		k=${kv%%=*} v=${kv#*=}
+		if ! grep -qx "$k $v" "$CLAMD_CONF"; then
+			if grep -q "^$k " "$CLAMD_CONF"; then
+				sed -i "s/^$k .*/$k $v/" "$CLAMD_CONF"
+			else
+				echo "$k $v" >> "$CLAMD_CONF"
+			fi
+			changed=1
+		fi
+	done
+	[ $changed = 1 ] && systemctl restart clamav-daemon.service
+	return 0
+}
+
+echo "# $(t u_limites)"
+ensure_limits || { echo "ERR $(t u_err_limites)" >&2; err=1; }
+
+# freshclam ya comprueba cada hora; forzarlo más a menudo hace que el CDN de
+# ClamAV bloquee las descargas durante horas, así que como mucho cada 2 h.
+if older_than "$STAMPS/freshclam" 120; then
+	echo "# $(t u_clamav)"
+	if systemctl restart clamav-freshclam.service; then
+		touch "$STAMPS/freshclam"
+	else
+		echo "ERR $(t u_err_clamav)" >&2; err=1
+	fi
+fi
+
+# fangfrisch respeta su propio intervalo por fuente
+echo "# $(t u_extra)"
+systemctl start fangfrisch.service || { echo "ERR $(t u_err_extra)" >&2; err=1; }
+
+# YARA Forge publica semanalmente: descargar solo si tiene más de un día
+if [ $FORCE = 1 ] || older_than /var/lib/yara-forge/core.yarc 1440; then
+	echo "# $(t u_yara)"
+	systemctl start update-yara-forge.service || { echo "ERR $(t u_err_yara)" >&2; err=1; }
+fi
+
+exit $err
