@@ -1,0 +1,35 @@
+name: revisar
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Herramientas
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck clamav clamav-daemon yara inotify-tools jq unzip > /dev/null
+      - name: shellcheck
+        run: shellcheck -x actualizar desinstalar.sh escanear escanear-gui instalar.sh pruebas/probar.sh sistema/nautilus-escanear sistema/update-yara-forge
+      # clamd solo con la firma de EICAR: no depende de bajar la base de firmas.
+      # Se arranca a mano: el servicio no arranca sin la base main/daily
+      - name: clamd
+        run: |
+          sudo systemctl stop clamav-freshclam clamav-daemon
+          sudo rm -f /var/lib/clamav/*
+          echo '44d88612fea8a8f36de82e1278abb02f:68:Eicar-Test-Signature' | sudo tee /var/lib/clamav/eicar.hdb > /dev/null
+          sudo chown clamav:clamav /var/lib/clamav/eicar.hdb
+          sudo install -d -o clamav -g clamav /var/run/clamav
+          sudo clamd
+          for i in $(seq 60); do [ -S /var/run/clamav/clamd.ctl ] && break; sleep 1; done
+          echo hola | clamdscan -
+      - name: Pruebas
+        run: bash pruebas/probar.sh
