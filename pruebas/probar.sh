@@ -43,6 +43,17 @@ mira marca.txt SOSPECHOSO
 mira eicar.zip INFECTADO
 mira marca.zip SOSPECHOSO
 
+# clamd caído: tiene que analizar con clamscan
+mkdir -p "$TD/sinclamd"
+printf '#!/bin/bash\necho "ERROR: Could not connect to clamd on LocalSocket /run/clamav/clamd.ctl: No such file or directory"\nexit 2\n' > "$TD/sinclamd/clamdscan"
+chmod +x "$TD/sinclamd/clamdscan"
+r=$(PATH=$TD/sinclamd:$PATH "$ESC" --offline --tsv "$TD/f/eicar.com" | cut -f1)
+if [ "$r" = INFECTADO ]; then
+	echo "ok    clamd caído: analiza con clamscan"
+else
+	echo "FALLO clamd caído → ${r:-nada} (se esperaba INFECTADO)"; fallos=$((fallos + 1))
+fi
+
 # Comprimidos con trampa
 python3 -I - "$TD/f" <<'PY'
 import io, sys, tarfile, zipfile

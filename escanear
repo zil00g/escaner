@@ -18,7 +18,7 @@
 # abusech-api-key (MalwareBazaar, ThreatFox, URLhaus), otx-api-key (opcional)
 # y osm-api-key.
 
-VERSION=7.2
+VERSION=7.2.1
 [ "$1" = --version ] && { echo "$VERSION"; exit; }
 BASE=$(dirname "$(readlink -f "$0")")
 # shellcheck source=idioma.sh
@@ -696,7 +696,7 @@ scan_file() {
 	size=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
 	clam=$(clamdscan --fdpass --no-summary --infected -- "$f" 2>&1)
 	rc=$?
-	if [ $rc -eq 2 ] && grep -qiE "can't connect|connection refused|no such file or directory.*clamd" <<< "$clam"; then
+	if [ $rc -eq 2 ] && grep -qiE "can't connect|could not connect|connection refused|no such file or directory.*clamd" <<< "$clam"; then
 		# clamd caído: usar clamscan directamente (lento: carga las firmas)
 		clam=$(clamscan --no-summary --infected -- "$f" 2>&1)
 		rc=$?
